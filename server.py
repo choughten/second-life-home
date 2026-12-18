@@ -1,6 +1,6 @@
 import json, os, subprocess, urllib.request, urllib.error
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, urlencode, parse_qs
+from urllib.parse import urlparse, urlencode, parse_qs, quote
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import time, threading, base64
@@ -28,9 +28,29 @@ CAMERAS={k:v for k,v in CAMERAS.items() if k not in EXCLUDE and (not INCLUDE or 
 if not DEMO and (not TOKEN or not AUTH_USER or not AUTH_PASS):
     raise SystemExit("Run python3 setup.py first, or set HA_TOKEN, DASHBOARD_USERNAME and DASHBOARD_PASSWORD. Use --demo to preview.")
 PLEX_PLAYERS=set(CONFIG.get("plex_players",[]))
+# Optional: media-player ID -> RustAmp web UI address. HA cannot see RustAmp's internet radio,
+# but RustAmp's own /api/status can, so the dashboard asks it directly.
+RUSTAMP={k:v.rstrip("/") for k,v in CONFIG.get("rustamp_players",{}).items() if isinstance(v,str) and urlparse(v).scheme in ("http","https") and urlparse(v).netloc}
 def provider(entity):
     # HA names Plex client entities media_player.plex_*; plex_players covers renamed ones.
     return "plex" if entity in PLEX_PLAYERS or entity.startswith("media_player.plex_") else "default"
+rustamp_cache={}
+def rustamp_now(entity):
+    """Internet-radio info from RustAmp, or None (not configured, not on radio, or unreachable)."""
+    base=RUSTAMP.get(entity)
+    if not base:return None
+    hit=rustamp_cache.get(entity)
+    if hit and time.time()<hit[0]:return hit[1]
+    value=None;ttl=2
+    try:
+        with urllib.request.urlopen(base+"/api/status",timeout=2) as r:now=(json.load(r) or {}).get("now") or {}
+        if now.get("source")=="radio":
+            art=now.get("art") or {}
+            path=art.get("path") if art.get("kind")=="station" and isinstance(art.get("path"),str) and urlparse(art["path"]).scheme in ("http","https") else None
+            value={"station":str(now.get("subtitle") or "Internet radio"),"title":str(now.get("title") or now.get("subtitle") or "Internet radio"),"label":str(now.get("label") or "Internet radio"),"paused":bool(now.get("paused")),"art":path}
+    except Exception:ttl=15  # back off while the Pi is unreachable
+    rustamp_cache[entity]=(time.time()+ttl,value)
+    return value
 def ha(path,data=None,timeout=12):
     req=urllib.request.Request(BASE+"/api/"+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+TOKEN,"Content-Type":"application/json"})
     with urllib.request.urlopen(req,timeout=timeout) as r:return json.load(r)
@@ -78,13 +98,22 @@ def devices():
 
         safe={k:a[k] for k in ("brightness","supported_features","device_class","unit_of_measurement","current_temperature","temperature","target_temp_high","target_temp_low","current_humidity","hvac_action","hvac_modes","min_temp","max_temp","preset_mode","preset_modes","media_title","media_artist","media_album_name","app_name","source","volume_level","is_volume_muted","group_members","shuffle","repeat","media_content_id","media_duration","media_position","media_position_updated_at") if k in a}
         name=a.get("friendly_name",entity)
+        shown=state["state"]
+        if domain=="media_player" and shown not in ("playing","paused"):
+            radio=rustamp_now(entity)
+            if radio:
+                # Internet radio runs outside Plex, so HA reports idle. Show it, and hide the
+                # HA transport/volume buttons because they would not control the radio.
+                shown="paused" if radio["paused"] else "playing"
+                safe.update({"media_title":radio["title"],"media_artist":radio["station"],"supported_features":0,"radio":True})
+                safe.pop("media_content_id",None)
         # Plex reports media_content_id as a number; the UI expects a string.
         if "media_content_id" in safe:safe["media_content_id"]=str(safe["media_content_id"])
         if domain=="media_player":
             safe["provider"]=provider(entity)
             # HA names Plex clients "Plex (Plexamp - Desktop)"; show just "Plexamp - Desktop".
             if safe["provider"]=="plex" and name.startswith("Plex (") and name.endswith(")"):name=name[6:-1]
-        result.append({"id":entity,"domain":domain,"name":name,"state":state["state"],"attributes":safe})
+        result.append({"id":entity,"domain":domain,"name":name,"state":shown,"attributes":safe})
     return result
 image_cache={}
 image_lock=threading.Lock()
@@ -249,10 +278,15 @@ class Handler(BaseHTTPRequestHandler):
                 entity=urlparse(self.path).path.rsplit("/",1)[1]
                 if entity not in MUSIC_PLAYERS:return self.reply(404,{"error":"Unknown speaker"})
                 state=ha("states/"+entity);attrs=state.get("attributes",{})
-                key=(entity,attrs.get("media_title"),attrs.get("media_album_name"))
+                radio=rustamp_now(entity) if state["state"] not in ("playing","paused") else None
+                key=(entity,"radio",radio["art"]) if radio else (entity,attrs.get("media_title"),attrs.get("media_album_name"))
                 cached=art_cache.get(entity)
                 if cached and cached[0]==key and time.time()-cached[1]<120:return self.reply(200,cached[2],cached[3])
-                req=urllib.request.Request(BASE+"/api/media_player_proxy/"+entity,headers={"Authorization":"Bearer "+TOKEN})
+                if radio:
+                    if not radio["art"]:return self.reply(404,{"error":"No artwork"})
+                    # RustAmp proxies the station icon, so the tablet never contacts the broadcaster.
+                    req=urllib.request.Request(RUSTAMP[entity]+"/api/radio/icon?url="+quote(radio["art"],safe=""))
+                else:req=urllib.request.Request(BASE+"/api/media_player_proxy/"+entity,headers={"Authorization":"Bearer "+TOKEN})
                 with urllib.request.urlopen(req,timeout=12) as r:
                     kind=r.headers.get("Content-Type","").split(";")[0];body=r.read(4*1024*1024)
                 if kind not in ("image/jpeg","image/png","image/webp"):return self.reply(404,{"error":"No artwork"})

@@ -201,27 +201,44 @@ class ServerTests(unittest.TestCase):
         self.assertFalse(self.calls)
 
     def test_rustamp_radio_overlays_idle_plex_player(self):
-        radio = {'station': 'LOFI BEATS', 'title': 'Laffey - Forever Changing', 'label': 'Internet radio', 'paused': False, 'art': 'https://example.test/icon.png'}
+        radio = {'station': 'LOFI BEATS', 'title': 'Laffey - Forever Changing', 'label': 'Internet radio', 'paused': False, 'art': 'https://example.test/icon.png', 'volume': 81}
 
         def devices():
             return {d['id']: d for d in json.loads(self.request('/api/devices')[1])['devices']}
         with patch.object(self.module, 'rustamp_now', side_effect=lambda e: radio if e == 'media_player.plex_amp' else None):
             plex = devices()['media_player.plex_amp']
             self.assertEqual((plex['state'], plex['attributes']['media_title'], plex['attributes']['media_artist']), ('playing', 'Laffey - Forever Changing', 'LOFI BEATS'))
-            self.assertEqual((plex['attributes']['radio'], plex['attributes']['supported_features']), (True, 0))
+            self.assertEqual((plex['attributes']['radio'], plex['attributes']['supported_features'], plex['attributes']['volume_level']), (True, 20485, 0.81))
             self.assertNotIn('radio', devices()['media_player.test']['attributes'])
             self.states[5]['state'] = 'playing'  # a real Plex session wins over the radio overlay
             self.assertNotIn('radio', devices()['media_player.plex_amp']['attributes'])
+
+    def test_radio_controls_go_to_rustamp_not_ha(self):
+        radio = {'station': 'S', 'title': 'T', 'label': 'Internet radio', 'paused': False, 'art': None, 'volume': 50}
+        sent = []
+        with patch.object(self.module, 'rustamp_now', side_effect=lambda e: radio if e == 'media_player.plex_amp' else None), patch.object(self.module, 'rustamp_post', side_effect=lambda e, p: sent.append(p)):
+            def send(action, **extra): return self.request('/api/control', dict({'entity': 'media_player.plex_amp', 'action': action}, **extra))[0]
+            self.assertEqual(send('media_play'), 200)   # already playing: nothing to toggle
+            self.assertEqual(send('media_pause'), 200)
+            radio['paused'] = True
+            self.assertEqual(send('media_pause'), 200)  # already paused
+            self.assertEqual(send('media_play'), 200)
+            self.assertEqual(send('media_stop'), 200)
+            self.assertEqual(send('volume_set', volume_level=0.256), 200)
+            self.assertEqual(send('volume_set', volume_level=9), 400)
+            self.assertEqual(send('media_next_track'), 409)
+        self.assertEqual(sent, ['/api/playpause', '/api/playpause', '/api/stop', '/api/volume?v=26'])
+        self.assertFalse(self.calls)
 
     def test_rustamp_status_parsing_and_failure(self):
         class Reply(io.BytesIO):
             def __enter__(self): return self
             def __exit__(self, *a): return False
-        payload = {'now': {'source': 'radio', 'title': None, 'subtitle': 'LOFI BEATS', 'label': 'Internet radio', 'paused': True, 'art': {'kind': 'station', 'path': 'https://example.test/i.png'}}}
+        payload = {'volume': 81, 'now': {'source': 'radio', 'title': None, 'subtitle': 'LOFI BEATS', 'label': 'Internet radio', 'paused': True, 'art': {'kind': 'station', 'path': 'https://example.test/i.png'}}}
         with patch.dict(self.module.RUSTAMP, {'media_player.plex_amp': 'http://rust.test:1'}), patch.object(self.module.urllib.request, 'urlopen', return_value=Reply(json.dumps(payload).encode())):
             self.module.rustamp_cache.clear()
             now = self.module.rustamp_now('media_player.plex_amp')
-        self.assertEqual((now['title'], now['paused'], now['art']), ('LOFI BEATS', True, 'https://example.test/i.png'))
+        self.assertEqual((now['title'], now['paused'], now['art'], now['volume']), ('LOFI BEATS', True, 'https://example.test/i.png', 81))
         with patch.dict(self.module.RUSTAMP, {'media_player.plex_amp': 'http://rust.test:1'}), patch.object(self.module.urllib.request, 'urlopen', side_effect=OSError('down')):
             self.module.rustamp_cache.clear()
             self.assertIsNone(self.module.rustamp_now('media_player.plex_amp'))

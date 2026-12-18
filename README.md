@@ -144,8 +144,9 @@ the Media page shows the station, the current song from the stream, and the stat
 
 The dashboard server reads `/api/status` from that address (it must be reachable from the
 dashboard server, not the tablet). A real Plex session always wins over the radio display.
-While radio is showing, HA's transport and volume buttons are hidden because they would not
-control the radio. If RustAmp is unreachable the player simply falls back to HA's state.
+While radio is showing, play/pause, stop and volume are sent straight to RustAmp's own API
+(HA's Plex commands would not reach the radio); next/previous are hidden because they do not
+apply to a station. If RustAmp is unreachable the player simply falls back to HA's state.
 
 ## Cameras: important compatibility detail
 

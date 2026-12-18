@@ -43,14 +43,19 @@ def rustamp_now(entity):
     if hit and time.time()<hit[0]:return hit[1]
     value=None;ttl=2
     try:
-        with urllib.request.urlopen(base+"/api/status",timeout=2) as r:now=(json.load(r) or {}).get("now") or {}
+        with urllib.request.urlopen(base+"/api/status",timeout=2) as r:status=json.load(r) or {}
+        now=status.get("now") or {};volume=status.get("volume")
         if now.get("source")=="radio":
             art=now.get("art") or {}
             path=art.get("path") if art.get("kind")=="station" and isinstance(art.get("path"),str) and urlparse(art["path"]).scheme in ("http","https") else None
-            value={"station":str(now.get("subtitle") or "Internet radio"),"title":str(now.get("title") or now.get("subtitle") or "Internet radio"),"label":str(now.get("label") or "Internet radio"),"paused":bool(now.get("paused")),"art":path}
+            value={"station":str(now.get("subtitle") or "Internet radio"),"title":str(now.get("title") or now.get("subtitle") or "Internet radio"),"label":str(now.get("label") or "Internet radio"),"paused":bool(now.get("paused")),"art":path,"volume":volume if isinstance(volume,(int,float)) and not isinstance(volume,bool) else None}
     except Exception:ttl=15  # back off while the Pi is unreachable
     rustamp_cache[entity]=(time.time()+ttl,value)
     return value
+def rustamp_post(entity,path):
+    req=urllib.request.Request(RUSTAMP[entity]+path,data=b"",method="POST")
+    with urllib.request.urlopen(req,timeout=4) as r:r.read(1024)
+    rustamp_cache.pop(entity,None)  # so the next poll sees the new state
 def ha(path,data=None,timeout=12):
     req=urllib.request.Request(BASE+"/api/"+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+TOKEN,"Content-Type":"application/json"})
     with urllib.request.urlopen(req,timeout=timeout) as r:return json.load(r)
@@ -102,10 +107,11 @@ def devices():
         if domain=="media_player" and shown not in ("playing","paused"):
             radio=rustamp_now(entity)
             if radio:
-                # Internet radio runs outside Plex, so HA reports idle. Show it, and hide the
-                # HA transport/volume buttons because they would not control the radio.
+                # Internet radio runs outside Plex, so HA reports idle. Show it; play/pause/stop/volume
+                # are sent to RustAmp itself (see /api/control), next/previous do not apply to radio.
                 shown="paused" if radio["paused"] else "playing"
-                safe.update({"media_title":radio["title"],"media_artist":radio["station"],"supported_features":0,"radio":True})
+                safe.update({"media_title":radio["title"],"media_artist":radio["station"],"supported_features":20485,"radio":True})  # pause|volume|stop|play
+                if radio["volume"] is not None:safe["volume_level"]=max(0,min(100,radio["volume"]))/100
                 safe.pop("media_content_id",None)
         # Plex reports media_content_id as a number; the UI expects a string.
         if "media_content_id" in safe:safe["media_content_id"]=str(safe["media_content_id"])
@@ -404,6 +410,18 @@ class Handler(BaseHTTPRequestHandler):
                         payload["preset_mode"]=value
                     else:return self.reply(403,{"error":"Unsupported thermostat action"})
                     ha("services/climate/"+action,payload)
+                    return self.reply(200,{"ok":True})
+                if domain=="media_player" and device["attributes"].get("radio"):
+                    current=rustamp_now(entity)
+                    if not current:return self.reply(409,{"error":"RustAmp radio is not available"})
+                    if action in ("media_play","media_pause"):
+                        if (action=="media_pause")!=current["paused"]:rustamp_post(entity,"/api/playpause")  # it is a toggle
+                    elif action=="media_stop":rustamp_post(entity,"/api/stop")
+                    elif action=="volume_set":
+                        value=command.get("volume_level")
+                        if isinstance(value,bool) or not isinstance(value,(int,float)) or not 0<=value<=1:return self.reply(400,{"error":"Invalid volume"})
+                        rustamp_post(entity,"/api/volume?v=%d"%round(value*100))
+                    else:return self.reply(409,{"error":"Not available while playing radio"})
                     return self.reply(200,{"ok":True})
                 allowed={"light":("turn_on","turn_off"),"switch":("turn_on","turn_off"),"fan":("turn_on","turn_off"),"media_player":("media_play","media_pause","media_stop","media_next_track","media_previous_track","volume_set")}
                 if action not in allowed.get(domain,()):return self.reply(403,{"error":"Action not supported"})

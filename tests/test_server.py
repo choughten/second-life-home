@@ -230,6 +230,49 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(sent, ['/api/playpause', '/api/playpause', '/api/stop', '/api/volume?v=26'])
         self.assertFalse(self.calls)
 
+    def radio_patches(self, sent, fetched):
+        stations = {'/api/radio/favorites': [{'stationuuid': 'fav-1', 'name': 'Saved FM', 'url': 'http://s/1', 'codec': 'MP3', 'bitrate': 128, 'countrycode': 'US'}],
+                    '/api/radio/top': [{'stationuuid': 'top-1', 'name': 'Top FM', 'url': 'http://s/2', 'url_resolved': 'http://s/2r', 'favicon': 'http://s/i.png', 'codec': 'AAC', 'bitrate': 64}, {'name': 'No id'}]}
+
+        class Reply(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        real = urllib.request.urlopen
+
+        def urlopen(req, timeout=0):
+            path = req if isinstance(req, str) else req.full_url
+            if 'rust.test:1' not in path:
+                return real(req, timeout=timeout)  # the test's own client
+            path = path.split('rust.test:1', 1)[1]
+            fetched.append(path)
+            return Reply(json.dumps(stations[path.split('?')[0]]).encode())
+        return (patch.dict(self.module.RUSTAMP, {'media_player.plex_amp': 'http://rust.test:1'}), patch.object(self.module.urllib.request, 'urlopen', side_effect=urlopen),
+                patch.object(self.module, 'rustamp_post', side_effect=lambda e, p, b=None: sent.append((p, b))), patch.object(self.module, 'rustamp_now', return_value=None))
+
+    def test_radio_lists_stations_and_only_listed_ones_can_be_played_or_saved(self):
+        sent, fetched = [], []
+        a, b, c, d = self.radio_patches(sent, fetched)
+        with a, b, c, d:
+            status, body = self.request('/api/radio?entity=media_player.plex_amp&view=top')
+            items = json.loads(body)['items']
+            self.assertEqual((status, [x['id'] for x in items], items[0]['fav'], items[0]['kind']), (200, ['top-1'], False, 'AAC 64k'))
+            self.assertEqual([x['id'] for x in json.loads(self.request('/api/radio?entity=media_player.plex_amp&view=favorites')[1])['items']], ['fav-1'])
+            def send(action, station, **extra): return self.request('/api/control', dict({'entity': 'media_player.plex_amp', 'action': action, 'station': station}, **extra))[0]
+            self.assertEqual(send('radio_play', 'top-1'), 200)
+            self.assertEqual(send('radio_play', 'never-listed'), 400)
+            self.assertEqual(send('radio_favorite', 'top-1', on=True), 200)
+            self.assertEqual(send('radio_favorite', 'fav-1', on=False), 200)
+            self.assertEqual(send('radio_favorite', 'fav-1', on='maybe'), 400)
+            self.assertEqual(self.request('/api/radio?entity=media_player.test&view=top')[0], 400)
+            self.assertEqual(self.request('/api/radio?entity=media_player.plex_amp&view=evil')[0], 400)
+        self.assertIn(('/api/radio/play?uuid=top-1&name=Top+FM&favicon=http%3A%2F%2Fs%2Fi.png&url=http%3A%2F%2Fs%2F2r', None), sent)
+        self.assertEqual(sent[1][0], '/api/radio/favorites/add')
+        self.assertEqual(sent[1][1]['stationuuid'], 'top-1')
+        self.assertEqual(sent[2], ('/api/radio/favorites/remove?uuid=fav-1', None))
+        self.assertEqual(len(sent), 3)
+        self.assertFalse(self.calls)
+
     def test_rustamp_status_parsing_and_failure(self):
         class Reply(io.BytesIO):
             def __enter__(self): return self

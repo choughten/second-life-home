@@ -52,10 +52,35 @@ def rustamp_now(entity):
     except Exception:ttl=15  # back off while the Pi is unreachable
     rustamp_cache[entity]=(time.time()+ttl,value)
     return value
-def rustamp_post(entity,path):
-    req=urllib.request.Request(RUSTAMP[entity]+path,data=b"",method="POST")
-    with urllib.request.urlopen(req,timeout=4) as r:r.read(1024)
+def rustamp_post(entity,path,body=None):
+    req=urllib.request.Request(RUSTAMP[entity]+path,data=b"" if body is None else json.dumps(body).encode(),method="POST",headers={} if body is None else {"Content-Type":"application/json"})
+    with urllib.request.urlopen(req,timeout=8) as r:r.read(1024)
     rustamp_cache.pop(entity,None)  # so the next poll sees the new state
+radio_seen={}
+radio_lock=threading.Lock()
+def radio_list(entity,view,query):
+    """Station lists from RustAmp (radio-browser). Remembers what was listed so only those can be played."""
+    if entity not in RUSTAMP:raise ValueError("Unknown player")
+    def get(path):
+        with urllib.request.urlopen(RUSTAMP[entity]+path,timeout=20) as r:return json.load(r)
+    favorites=get("/api/radio/favorites")
+    saved={x.get("stationuuid") for x in favorites if isinstance(x,dict)}
+    if view=="favorites":stations=favorites
+    elif view=="search":stations=get("/api/radio/search?"+urlencode({"q":query}))
+    else:stations=get("/api/radio/top")
+    items=[];now=time.time()
+    with radio_lock:
+        if len(radio_seen)>3000:radio_seen.clear()
+        for x in stations[:100]:
+            uuid=x.get("stationuuid") if isinstance(x,dict) else None
+            if not isinstance(uuid,str) or not x.get("name"):continue
+            radio_seen[(entity,uuid)]=(now,x)
+            detail=" ".join(str(v) for v in (x.get("codec") or "",("%sk"%x["bitrate"]) if x.get("bitrate") else "") if v)
+            items.append({"id":uuid,"title":str(x["name"]),"kind":" · ".join(v for v in (detail,str(x.get("countrycode") or "")) if v) or "Station","fav":uuid in saved})
+    return {"title":{"favorites":"Favorite stations","search":"Search results"}.get(view,"Top stations"),"items":items}
+def radio_station(entity,uuid):
+    with radio_lock:hit=radio_seen.get((entity,uuid))
+    return hit[1] if hit and time.time()-hit[0]<3600 else None
 def ha(path,data=None,timeout=12):
     req=urllib.request.Request(BASE+"/api/"+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+TOKEN,"Content-Type":"application/json"})
     with urllib.request.urlopen(req,timeout=timeout) as r:return json.load(r)
@@ -117,6 +142,7 @@ def devices():
         if "media_content_id" in safe:safe["media_content_id"]=str(safe["media_content_id"])
         if domain=="media_player":
             safe["provider"]=provider(entity)
+            if entity in RUSTAMP:safe["rustamp"]=True
             # HA names Plex clients "Plex (Plexamp - Desktop)"; show just "Plexamp - Desktop".
             if safe["provider"]=="plex" and name.startswith("Plex (") and name.endswith(")"):name=name[6:-1]
         result.append({"id":entity,"domain":domain,"name":name,"state":shown,"attributes":safe})
@@ -308,6 +334,11 @@ class Handler(BaseHTTPRequestHandler):
                     item=result.get(key)
                     if item:items.append({"label":label,"title":item.get("stream_title") or item.get("name",""),"duration":item.get("duration")})
                 return self.reply(200,{"items":items,"count":result.get("items",0),"shuffle":result.get("shuffle_enabled"),"repeat":result.get("repeat_mode")})
+            if self.path.startswith("/api/radio?"):
+                q=parse_qs(urlparse(self.path).query);entity,view,text=(q.get(k,[""])[0] for k in ("entity","view","q"))
+                if entity not in RUSTAMP or entity not in MUSIC_PLAYERS:return self.reply(400,{"error":"Unknown player"})
+                if view not in ("favorites","top","search") or len(text)>80:return self.reply(400,{"error":"Invalid radio request"})
+                return self.reply(200,radio_list(entity,view,text.strip()))
             if self.path.startswith("/api/browse?"):
                 q=parse_qs(urlparse(self.path).query);entity,ctype,cid=(q.get(k,[""])[0] for k in ("entity","type","id"))
                 if entity not in MUSIC_PLAYERS:return self.reply(400,{"error":"Unknown speaker"})
@@ -357,6 +388,16 @@ class Handler(BaseHTTPRequestHandler):
                     members=[x for x in device["attributes"].get("group_members",[]) if x in MUSIC_PLAYERS and x!=entity]
                     ha("services/media_player/play_media",{"entity_id":entity,"media_content_id":item["id"],"media_content_type":item["type"]})
                     if members:ha("services/media_player/join",{"entity_id":entity,"group_members":members})
+                    return self.reply(200,{"ok":True})
+                if domain=="media_player" and action in ("radio_play","radio_favorite"):
+                    if entity not in RUSTAMP or entity not in MUSIC_PLAYERS:return self.reply(403,{"error":"Radio is not available for this player"})
+                    uuid=command.get("station");station=radio_station(entity,uuid) if isinstance(uuid,str) else None
+                    if not station:return self.reply(400,{"error":"Station no longer available. Reopen the radio list."})
+                    if action=="radio_play":
+                        rustamp_post(entity,"/api/radio/play?"+urlencode({"uuid":uuid,"name":station.get("name",""),"favicon":station.get("favicon") or "","url":station.get("url_resolved") or station.get("url") or ""}))
+                    elif command.get("on") is True:rustamp_post(entity,"/api/radio/favorites/add",station)
+                    elif command.get("on") is False:rustamp_post(entity,"/api/radio/favorites/remove?"+urlencode({"uuid":uuid}))
+                    else:return self.reply(400,{"error":"Invalid favorite"})
                     return self.reply(200,{"ok":True})
                 if domain=="media_player" and action=="play_browse":
                     if entity not in MUSIC_PLAYERS:return self.reply(403,{"error":"Unsupported music player"})

@@ -142,7 +142,9 @@ the Media page shows the station, the current song from the stream, and the stat
 "rustamp_players": {"media_player.plex_rustamp_linux": "http://192.168.0.81:32500"}
 ```
 
-The dashboard server reads `/api/status` from that address (it must be reachable from the
+Open **Browse → ♫ Radio** to pick a station: your RustAmp favorites, the most-listened
+stations worldwide, or a search. ☆ Save adds a station to RustAmp's favorites (and ★ Saved
+removes it). The dashboard server reads `/api/status` from that address (it must be reachable from the
 dashboard server, not the tablet). A real Plex session always wins over the radio display.
 While radio is showing, play/pause, stop and volume are sent straight to RustAmp's own API
 (HA's Plex commands would not reach the radio); next/previous are hidden because they do not

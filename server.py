@@ -78,6 +78,8 @@ def devices():
 
         safe={k:a[k] for k in ("brightness","supported_features","device_class","unit_of_measurement","current_temperature","temperature","target_temp_high","target_temp_low","current_humidity","hvac_action","hvac_modes","min_temp","max_temp","preset_mode","preset_modes","media_title","media_artist","media_album_name","app_name","source","volume_level","is_volume_muted","group_members","shuffle","repeat","media_content_id","media_duration","media_position","media_position_updated_at") if k in a}
         name=a.get("friendly_name",entity)
+        # Plex reports media_content_id as a number; the UI expects a string.
+        if "media_content_id" in safe:safe["media_content_id"]=str(safe["media_content_id"])
         if domain=="media_player":
             safe["provider"]=provider(entity)
             # HA names Plex clients "Plex (Plexamp - Desktop)"; show just "Plexamp - Desktop".

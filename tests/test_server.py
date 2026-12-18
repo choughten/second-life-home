@@ -50,7 +50,7 @@ class ServerTests(unittest.TestCase):
             {'entity_id': 'climate.test', 'state': 'heat', 'attributes': {'min_temp': 50, 'max_temp': 90, 'temperature': 69, 'hvac_modes': ['heat', 'off'], 'preset_modes': ['none', 'eco']}},
             {'entity_id': 'media_player.test', 'state': 'playing', 'attributes': {'group_members': ['media_player.test', 'media_player.second']}},
             {'entity_id': 'media_player.second', 'state': 'idle', 'attributes': {}},
-            {'entity_id': 'media_player.plex_amp', 'state': 'idle', 'attributes': {'friendly_name': 'Plex (Plexamp - Desktop)', 'supported_features': 152127}},
+            {'entity_id': 'media_player.plex_amp', 'state': 'idle', 'attributes': {'friendly_name': 'Plex (Plexamp - Desktop)', 'supported_features': 152127, 'media_content_id': 6520, 'media_title': 'Boomtown'}},
         ]
 
         def ha(path, data=None, timeout=12):
@@ -163,6 +163,7 @@ class ServerTests(unittest.TestCase):
         plex = next(d for d in data if d['id'] == 'media_player.plex_amp')
         self.assertEqual((plex['name'], plex['attributes']['provider']), ('Plexamp - Desktop', 'plex'))
         self.assertEqual(next(d for d in data if d['id'] == 'media_player.test')['attributes']['provider'], 'default')
+        self.assertEqual(plex['attributes']['media_content_id'], '6520')
 
     def test_browse_lists_items_and_hides_recommended(self):
         self.module.browse_cache.clear()

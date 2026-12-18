@@ -21,8 +21,8 @@ class ServerTests(unittest.TestCase):
         cls.cfg = {
             'ha_token': 'test-only-token', 'auth': {'username': 'test', 'password': 'test-only-password'},
             'title': '</script><script>bad()</script>', 'timezone': 'UTC',
-            'include_entities': ['light.test', 'climate.test', 'media_player.test', 'media_player.second'],
-            'music_players': ['media_player.test', 'media_player.second'],
+            'include_entities': ['light.test', 'climate.test', 'media_player.test', 'media_player.second', 'media_player.plex_amp'],
+            'music_players': ['media_player.test', 'media_player.second', 'media_player.plex_amp'],
         }
         path = Path(cls.temp.name) / 'config.json'
         path.write_text(json.dumps(cls.cfg))
@@ -50,9 +50,10 @@ class ServerTests(unittest.TestCase):
             {'entity_id': 'climate.test', 'state': 'heat', 'attributes': {'min_temp': 50, 'max_temp': 90, 'temperature': 69, 'hvac_modes': ['heat', 'off'], 'preset_modes': ['none', 'eco']}},
             {'entity_id': 'media_player.test', 'state': 'playing', 'attributes': {'group_members': ['media_player.test', 'media_player.second']}},
             {'entity_id': 'media_player.second', 'state': 'idle', 'attributes': {}},
+            {'entity_id': 'media_player.plex_amp', 'state': 'idle', 'attributes': {'friendly_name': 'Plex (Plexamp - Desktop)', 'supported_features': 152127}},
         ]
 
-        def ha(path, data=None):
+        def ha(path, data=None, timeout=12):
             if data is not None:
                 self.calls.append((path, data))
                 return {}
@@ -97,7 +98,7 @@ class ServerTests(unittest.TestCase):
     def test_devices_are_allowlisted_and_secrets_removed(self):
         _, body = self.request('/api/devices')
         data = json.loads(body)
-        self.assertEqual(len(data['devices']), 4)
+        self.assertEqual(len(data['devices']), 5)
         self.assertNotIn(b'never-export-this', body)
         self.assertNotIn(b'light.private', body)
 
@@ -142,6 +143,66 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertFalse(self.calls)
 
+    def browse_tree(self):
+        tree = {'title': 'Server', 'children': [
+            {'title': 'Music', 'media_content_id': 'plex://srv/3', 'media_content_type': 'library', 'can_play': False, 'can_expand': True},
+            {'title': 'Recommended', 'media_content_id': 'plex://srv/server/Recommended', 'media_content_type': 'server', 'can_play': False, 'can_expand': True},
+            {'title': 'Abba', 'media_content_id': 'plex://srv/1364', 'media_content_type': 'artist', 'can_play': True, 'can_expand': True},
+        ]}
+        original = self.module.ha
+
+        def ha(path, data=None, timeout=12):
+            if path.startswith('services/media_player/browse_media'):
+                self.calls.append((path, data))
+                return {'service_response': {data['entity_id']: tree}}
+            return original(path, data, timeout)
+        return patch.object(self.module, 'ha', side_effect=ha)
+
+    def test_plex_players_are_provider_tagged_and_renamed(self):
+        data = json.loads(self.request('/api/devices')[1])['devices']
+        plex = next(d for d in data if d['id'] == 'media_player.plex_amp')
+        self.assertEqual((plex['name'], plex['attributes']['provider']), ('Plexamp - Desktop', 'plex'))
+        self.assertEqual(next(d for d in data if d['id'] == 'media_player.test')['attributes']['provider'], 'default')
+
+    def test_browse_lists_items_and_hides_recommended(self):
+        self.module.browse_cache.clear()
+        with self.browse_tree():
+            status, body = self.request('/api/browse?entity=media_player.plex_amp')
+        self.assertEqual(status, 200)
+        self.assertEqual([x['title'] for x in json.loads(body)['items']], ['Music', 'Abba'])
+        self.assertEqual(self.request('/api/browse?entity=light.test')[0], 400)
+
+    def test_only_browsed_items_can_be_played_and_plex_can_shuffle(self):
+        self.module.browse_cache.clear()
+        self.module.browse_seen.clear()
+        play = {'entity': 'media_player.plex_amp', 'action': 'play_browse', 'type': 'artist', 'id': 'plex://srv/1364'}
+        self.assertEqual(self.request('/api/control', play)[0], 400)
+        self.assertFalse(self.calls)
+        with self.browse_tree():
+            self.request('/api/browse?entity=media_player.plex_amp')
+        self.calls.clear()
+        self.assertEqual(self.request('/api/control', dict(play, id='https://attacker.example/a'))[0], 400)
+        self.assertEqual(self.request('/api/control', play)[0], 200)
+        self.assertEqual(self.request('/api/control', dict(play, shuffle=True))[0], 200)
+        self.assertEqual(self.calls, [
+            ('services/media_player/play_media', {'entity_id': 'media_player.plex_amp', 'media_content_id': 'plex://srv/1364', 'media_content_type': 'artist'}),
+            ('services/media_player/play_media', {'entity_id': 'media_player.plex_amp', 'media_content_id': 'plex://srv/1364?shuffle=1', 'media_content_type': 'artist'}),
+        ])
+
+    def test_plex_players_reject_music_assistant_only_actions(self):
+        for path, payload in [
+            (None, {'entity': 'media_player.plex_amp', 'action': 'play_selection', 'category': 'radio', 'item': 'x'}),
+            (None, {'entity': 'media_player.plex_amp', 'action': 'favorite'}),
+            (None, {'entity': 'media_player.test', 'action': 'set_speakers', 'members': ['media_player.test', 'media_player.plex_amp']}),
+        ]:
+            self.assertEqual(self.request('/api/control', payload)[0], 400)
+        self.assertEqual(self.request('/api/music-queue?entity=media_player.plex_amp')[0], 400)
+        self.assertFalse(self.calls)
+
+    def test_plex_can_be_stopped(self):
+        self.assertEqual(self.request('/api/control', {'entity': 'media_player.plex_amp', 'action': 'media_stop'})[0], 200)
+        self.assertEqual(self.calls, [('services/media_player/media_stop', {'entity_id': 'media_player.plex_amp'})])
+
     def test_auto_and_eco_target_changes_are_rejected(self):
         climate = self.states[2]
         for state, preset in [('heat_cool', 'none'), ('heat', 'eco'), ('off', 'none')]:
@@ -157,11 +218,12 @@ class WizardTests(unittest.TestCase):
         wizard = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(wizard)
         states = [{'entity_id': domain + '.sample', 'attributes': {'friendly_name': domain, 'app_id': 'music_assistant'}} for domain in ['calendar', 'camera', 'media_player', 'light', 'climate', 'sensor', 'weather']]
+        states.append({'entity_id': 'media_player.plex_phone', 'attributes': {'friendly_name': 'Plex (Plexamp - Phone)'}})
 
         def fake_open(req, timeout):
             return io.BytesIO(json.dumps({'time_zone': 'UTC'} if req.full_url.endswith('/api/config') else states).encode())
 
-        answers = iter(['http://ha.example:8123'] + ['all'] * 7 + ['Test home', 'test'])
+        answers = iter(['http://ha.example:8123'] + ['all'] * 8 + ['Test home', 'test'])
         old_cwd = os.getcwd()
         try:
             with tempfile.TemporaryDirectory() as directory:
@@ -169,11 +231,13 @@ class WizardTests(unittest.TestCase):
                 with patch('builtins.input', side_effect=lambda _: next(answers)), patch.object(wizard.getpass, 'getpass', side_effect=['fake-token', 'fake-password']), patch.dict(os.environ, {'HA_TOKEN': ''}), patch.object(wizard.urllib.request, 'urlopen', side_effect=fake_open), patch('sys.stdout', new_callable=io.StringIO):
                     wizard.main()
                 config = json.loads(Path('config.json').read_text())
-                self.assertEqual(config['music_players'], ['media_player.sample'])
+                self.assertEqual(config['music_players'], ['media_player.sample', 'media_player.plex_phone'])
+                self.assertEqual(config['plex_players'], ['media_player.plex_phone'])
                 self.assertEqual(config['calendars'], {'calendar.sample': 'calendar'})
-                self.assertEqual(config['include_entities'], ['camera.sample', 'media_player.sample', 'light.sample', 'climate.sample', 'sensor.sample'])
+                self.assertEqual(config['include_entities'], ['camera.sample', 'media_player.sample', 'media_player.plex_phone', 'light.sample', 'climate.sample', 'sensor.sample'])
                 if os.name != 'nt':
                     self.assertEqual(Path('config.json').stat().st_mode & 0o777, 0o600)
+                os.chdir(old_cwd)  # Windows cannot delete the temp dir while it is the cwd
         finally:
             os.chdir(old_cwd)
 

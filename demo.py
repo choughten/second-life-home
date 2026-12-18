@@ -15,6 +15,7 @@ def response(path):
         {'id': 'climate.demo', 'domain': 'climate', 'name': 'Living room', 'state': 'heat', 'attributes': {'current_temperature': 70, 'temperature': 69, 'current_humidity': 45, 'hvac_action': 'idle', 'hvac_modes': ['heat', 'cool', 'off'], 'min_temp': 50, 'max_temp': 90}},
         {'id': 'camera.demo', 'domain': 'camera', 'name': 'Front garden', 'state': 'idle', 'attributes': {}},
         {'id': 'media_player.demo', 'domain': 'media_player', 'name': 'Living room', 'state': 'playing', 'attributes': {'media_title': 'A second life', 'media_artist': 'Demo artist', 'media_album_name': 'Old hardware, new tricks', 'volume_level': 0.3, 'supported_features': 8320575, 'shuffle': False, 'repeat': 'off', 'group_members': []}},
+        {'id': 'media_player.plex_plexamp_demo', 'domain': 'media_player', 'name': 'Plexamp - Desktop', 'state': 'paused', 'attributes': {'media_title': 'Demo track', 'media_artist': 'Demo artist', 'media_album_name': 'Plex demo', 'volume_level': 0.4, 'supported_features': 152127, 'provider': 'plex'}},
         {'id': 'media_player.demo_kitchen', 'domain': 'media_player', 'name': 'Kitchen', 'state': 'idle', 'attributes': {'volume_level': 0.2, 'supported_features': 8320575, 'group_members': []}},
     ]
     events = []
@@ -32,6 +33,19 @@ def response(path):
     elif path.startswith('/api/music?'):
         category = parse_qs(urlparse(path).query).get('category', ['radio'])[0]
         data = {'items': [{'id': 'demo://%s/%s' % (category, i), 'title': '%s %s' % ('Demo station' if category == 'radio' else 'Demo playlist', i), 'type': 'music'} for i in range(1, 10)]}
+    elif path.startswith('/api/browse?'):
+        query = parse_qs(urlparse(path).query)
+        kind, ident = query.get('type', [''])[0], query.get('id', [''])[0]
+        if not kind:
+            data = {'title': 'Demo server', 'items': [{'id': 'plex://demo/3', 'title': 'Music', 'type': 'library', 'play': False, 'open': True}, {'id': 'plex://demo/all', 'title': 'Playlists', 'type': 'playlists', 'play': False, 'open': True}]}
+        elif kind == 'artist':
+            data = {'title': 'Demo artist', 'items': [{'id': 'plex://demo/%s' % (200 + i), 'title': 'Demo album %s' % i, 'type': 'album', 'play': True, 'open': True} for i in range(1, 4)]}
+        elif kind == 'album':
+            data = {'title': 'Demo album', 'items': [{'id': 'plex://demo/%s' % (300 + i), 'title': '%s. Demo track' % i, 'type': 'track', 'play': True, 'open': False} for i in range(1, 6)]}
+        elif kind == 'playlists':
+            data = {'title': 'Playlists', 'items': [{'id': 'plex://demo/%s' % (400 + i), 'title': 'Demo playlist %s' % i, 'type': 'playlist', 'play': True, 'open': True} for i in range(1, 4)]}
+        else:
+            data = {'title': 'Music', 'items': [{'id': 'plex://demo/%s' % (100 + i), 'title': 'Demo artist %s' % i, 'type': 'artist', 'play': True, 'open': True} for i in range(1, 25)]}
     elif path.startswith('/api/music-queue?'):
         data = {'items': [{'label': 'Now', 'title': 'A second life'}, {'label': 'Next', 'title': 'Something new'}], 'count': 2}
     else:

@@ -10,7 +10,7 @@ ARGS=argparse.ArgumentParser(description="Second Life Home dashboard")
 ARGS.add_argument("--demo",action="store_true",help="Synthetic data, no Home Assistant required")
 ARGS.add_argument("--config",default=os.environ.get("DASHBOARD_CONFIG","config.json"))
 OPTIONS=ARGS.parse_args() if __name__=="__main__" else argparse.Namespace(demo=False,config=os.environ.get("DASHBOARD_CONFIG","config.json"))
-CONFIG=json.loads(Path(OPTIONS.config).read_text()) if Path(OPTIONS.config).exists() else {}
+CONFIG=json.loads(Path(OPTIONS.config).read_text(encoding="utf-8")) if Path(OPTIONS.config).exists() else {}
 DEMO=OPTIONS.demo or os.environ.get("DASHBOARD_DEMO")=="1"
 if DEMO:CONFIG={}
 BASE=os.environ.get("HA_URL",CONFIG.get("ha_url","http://localhost:8123")).rstrip("/")
@@ -27,9 +27,13 @@ MUSIC_PLAYERS=tuple(x for x in MUSIC_PLAYERS if x not in EXCLUDE and (not INCLUD
 CAMERAS={k:v for k,v in CAMERAS.items() if k not in EXCLUDE and (not INCLUDE or k in INCLUDE)}
 if not DEMO and (not TOKEN or not AUTH_USER or not AUTH_PASS):
     raise SystemExit("Run python3 setup.py first, or set HA_TOKEN, DASHBOARD_USERNAME and DASHBOARD_PASSWORD. Use --demo to preview.")
-def ha(path,data=None):
+PLEX_PLAYERS=set(CONFIG.get("plex_players",[]))
+def provider(entity):
+    # HA names Plex client entities media_player.plex_*; plex_players covers renamed ones.
+    return "plex" if entity in PLEX_PLAYERS or entity.startswith("media_player.plex_") else "default"
+def ha(path,data=None,timeout=12):
     req=urllib.request.Request(BASE+"/api/"+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+TOKEN,"Content-Type":"application/json"})
-    with urllib.request.urlopen(req,timeout=12) as r:return json.load(r)
+    with urllib.request.urlopen(req,timeout=timeout) as r:return json.load(r)
 calendar_cache={}
 calendar_lock=threading.Lock()
 def agenda():
@@ -73,7 +77,12 @@ def devices():
         # Prefer named Wyze camera entities over old generic camera duplicates.
 
         safe={k:a[k] for k in ("brightness","supported_features","device_class","unit_of_measurement","current_temperature","temperature","target_temp_high","target_temp_low","current_humidity","hvac_action","hvac_modes","min_temp","max_temp","preset_mode","preset_modes","media_title","media_artist","media_album_name","app_name","source","volume_level","is_volume_muted","group_members","shuffle","repeat","media_content_id","media_duration","media_position","media_position_updated_at") if k in a}
-        result.append({"id":entity,"domain":domain,"name":a.get("friendly_name",entity),"state":state["state"],"attributes":safe})
+        name=a.get("friendly_name",entity)
+        if domain=="media_player":
+            safe["provider"]=provider(entity)
+            # HA names Plex clients "Plex (Plexamp - Desktop)"; show just "Plexamp - Desktop".
+            if safe["provider"]=="plex" and name.startswith("Plex (") and name.endswith(")"):name=name[6:-1]
+        result.append({"id":entity,"domain":domain,"name":name,"state":state["state"],"attributes":safe})
     return result
 image_cache={}
 image_lock=threading.Lock()
@@ -135,15 +144,46 @@ login_lock=threading.Lock()
 music_lock=threading.Lock()
 def music_items(category):
     if category not in ("radio","playlists"):raise ValueError("Unknown music category")
-    if not MUSIC_PLAYERS:return []
+    # The radio/playlist tabs are Music Assistant features; Plex players use the browser below.
+    browsers=[x for x in MUSIC_PLAYERS if provider(x)!="plex"]
+    if not browsers:return []
     with music_lock:
         cached=music_cache.get(category)
         if cached and time.time()-cached[0]<120:return cached[1]
-        result=ha("services/media_player/browse_media?return_response",{"entity_id":MUSIC_PLAYERS[0],"media_content_type":"music_assistant","media_content_id":category})
-        tree=result["service_response"][MUSIC_PLAYERS[0]]
+        result=ha("services/media_player/browse_media?return_response",{"entity_id":browsers[0],"media_content_type":"music_assistant","media_content_id":category})
+        tree=result["service_response"][browsers[0]]
         items=[{"id":x["media_content_id"],"title":x["title"],"type":x["media_content_type"]} for x in tree.get("children",[]) if x.get("can_play")]
         music_cache[category]=(time.time(),items)
         return items
+
+# Generic media browser (HA media_player.browse_media). Used for Plex/Plexamp, whose
+# libraries, playlists, artists and albums are a tree rather than Music Assistant tabs.
+browse_cache={}
+browse_seen={}
+browse_lock=threading.Lock()
+def browse_scope(entity):
+    # All Plex clients share one server tree; other players are browsed per entity.
+    return "plex" if provider(entity)=="plex" else entity
+def browse_media(entity,ctype="",cid=""):
+    if entity not in MUSIC_PLAYERS:raise ValueError("Unknown speaker")
+    scope=browse_scope(entity);key=(scope,ctype,cid);now=time.time()
+    with browse_lock:
+        cached=browse_cache.get(key)
+        if cached and now-cached[0]<300:return cached[1]
+    payload={"entity_id":entity}
+    if ctype:payload["media_content_type"]=ctype
+    if cid:payload["media_content_id"]=cid
+    tree=ha("services/media_player/browse_media?return_response",payload,60)["service_response"][entity]
+    items=[{"id":x["media_content_id"],"title":x.get("title",""),"type":x["media_content_type"],"play":bool(x.get("can_play")),"open":bool(x.get("can_expand"))} for x in tree.get("children",[])[:800] if isinstance(x.get("media_content_id"),str) and isinstance(x.get("media_content_type"),str)]
+    if scope=="plex" and not ctype and not cid:items=[x for x in items if not x["id"].endswith("/server/Recommended")]
+    data={"title":tree.get("title",""),"items":items}
+    with browse_lock:
+        if len(browse_cache)>100:browse_cache.clear()
+        if len(browse_seen)>5000:browse_seen.clear()
+        browse_cache[key]=(now,data)
+        for x in items:
+            if x["play"]:browse_seen[(scope,x["type"],x["id"])]=now
+    return data
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args):pass
@@ -175,7 +215,7 @@ class Handler(BaseHTTPRequestHandler):
             if DEMO and self.path.startswith("/api/"):return self.demo_get()
             if self.path=="/":
                 public={"title":CONFIG.get("title","Second Life Home"),"location":CONFIG.get("location",""),"timezone":CONFIG.get("timezone","UTC"),"home_camera":CONFIG.get("home_camera",""),"camera_settings":CONFIG.get("camera_settings",[])}
-                page=Path(__file__).with_name("dashboard.html").read_text()
+                page=Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8")
                 page=page.replace("/*PUBLIC_CONFIG*/", "window.DASHBOARD_CONFIG="+json.dumps(public).replace("<","\\u003c")+";")
                 return self.reply(200,page,"text/html; charset=utf-8")
             if self.path.startswith("/api/month?"):
@@ -219,12 +259,18 @@ class Handler(BaseHTTPRequestHandler):
             if self.path.startswith("/api/music-queue?"):
                 entity=parse_qs(urlparse(self.path).query).get("entity",[""])[0]
                 if entity not in MUSIC_PLAYERS:return self.reply(400,{"error":"Unknown speaker"})
+                if provider(entity)=="plex":return self.reply(400,{"error":"Queue is not available for Plex players"})
                 result=ha("services/music_assistant/get_queue?return_response",{"entity_id":entity})["service_response"][entity]
                 items=[]
                 for label,key in (("Now","current_item"),("Next","next_item")):
                     item=result.get(key)
                     if item:items.append({"label":label,"title":item.get("stream_title") or item.get("name",""),"duration":item.get("duration")})
                 return self.reply(200,{"items":items,"count":result.get("items",0),"shuffle":result.get("shuffle_enabled"),"repeat":result.get("repeat_mode")})
+            if self.path.startswith("/api/browse?"):
+                q=parse_qs(urlparse(self.path).query);entity,ctype,cid=(q.get(k,[""])[0] for k in ("entity","type","id"))
+                if entity not in MUSIC_PLAYERS:return self.reply(400,{"error":"Unknown speaker"})
+                if len(ctype)>64 or len(cid)>512:return self.reply(400,{"error":"Invalid browse request"})
+                return self.reply(200,browse_media(entity,ctype,cid))
             if self.path.startswith("/api/music?"):
                 category=parse_qs(urlparse(self.path).query).get("category",["radio"])[0]
                 return self.reply(200,{"items":music_items(category)})
@@ -260,6 +306,7 @@ class Handler(BaseHTTPRequestHandler):
                 domain=device["domain"]
                 if domain=="media_player" and action=="play_selection":
                     if entity not in MUSIC_PLAYERS:return self.reply(403,{"error":"Unsupported music player"})
+                    if provider(entity)=="plex":return self.reply(400,{"error":"Use the Plex browser for Plex players"})
                     if device["state"] in ("unavailable","unknown"):return self.reply(409,{"error":"Speaker unavailable"})
                     category=command.get("category")
                     if category not in ("radio","playlists"):return self.reply(400,{"error":"Invalid music category"})
@@ -269,11 +316,23 @@ class Handler(BaseHTTPRequestHandler):
                     ha("services/media_player/play_media",{"entity_id":entity,"media_content_id":item["id"],"media_content_type":item["type"]})
                     if members:ha("services/media_player/join",{"entity_id":entity,"group_members":members})
                     return self.reply(200,{"ok":True})
+                if domain=="media_player" and action=="play_browse":
+                    if entity not in MUSIC_PLAYERS:return self.reply(403,{"error":"Unsupported music player"})
+                    if device["state"] in ("unavailable","unknown"):return self.reply(409,{"error":"Player unavailable. Open Plexamp on that device and try again."})
+                    ctype=command.get("type");cid=command.get("id")
+                    if not isinstance(ctype,str) or not isinstance(cid,str):return self.reply(400,{"error":"Invalid selection"})
+                    # Only items the server itself listed while browsing can be played.
+                    with browse_lock:known=time.time()-browse_seen.get((browse_scope(entity),ctype,cid),0)<3600
+                    if not known:return self.reply(400,{"error":"Selection no longer available. Reopen the music browser."})
+                    if command.get("shuffle") is True and provider(entity)=="plex" and cid.startswith("plex://") and "?" not in cid:cid+="?shuffle=1"
+                    ha("services/media_player/play_media",{"entity_id":entity,"media_content_id":cid,"media_content_type":ctype})
+                    return self.reply(200,{"ok":True})
                 if domain=="media_player" and action in ("set_speakers","favorite","shuffle_set","repeat_set"):
                     if entity not in MUSIC_PLAYERS:return self.reply(403,{"error":"Unsupported speaker"})
                     if action=="set_speakers":
                         members=command.get("members")
                         if not isinstance(members,list) or len(members)>len(MUSIC_PLAYERS) or entity not in members or any(x not in MUSIC_PLAYERS for x in members):return self.reply(400,{"error":"Invalid speaker group"})
+                        if any(provider(x)=="plex" for x in members):return self.reply(400,{"error":"Plex players cannot be grouped"})
                         old=device["attributes"].get("group_members",[])
                         for member in old:
                             if member in MUSIC_PLAYERS and member!=entity and member not in members:ha("services/media_player/unjoin",{"entity_id":member})
@@ -281,6 +340,7 @@ class Handler(BaseHTTPRequestHandler):
                         if others:ha("services/media_player/join",{"entity_id":entity,"group_members":others})
                         elif old:ha("services/media_player/unjoin",{"entity_id":entity})
                     elif action=="favorite":
+                        if provider(entity)=="plex" and entity not in CONFIG.get("favorite_buttons",{}):return self.reply(400,{"error":"Favorites are not available for Plex players"})
                         ha("services/button/press",{"entity_id":CONFIG.get("favorite_buttons",{}).get(entity,"button."+entity.split(".",1)[1]+"_favorite_current_song")})
                     elif action=="shuffle_set":
                         if not isinstance(command.get("shuffle"),bool):return self.reply(400,{"error":"Invalid shuffle"})
@@ -309,7 +369,7 @@ class Handler(BaseHTTPRequestHandler):
                     else:return self.reply(403,{"error":"Unsupported thermostat action"})
                     ha("services/climate/"+action,payload)
                     return self.reply(200,{"ok":True})
-                allowed={"light":("turn_on","turn_off"),"switch":("turn_on","turn_off"),"fan":("turn_on","turn_off"),"media_player":("media_play","media_pause","media_next_track","media_previous_track","volume_set")}
+                allowed={"light":("turn_on","turn_off"),"switch":("turn_on","turn_off"),"fan":("turn_on","turn_off"),"media_player":("media_play","media_pause","media_stop","media_next_track","media_previous_track","volume_set")}
                 if action not in allowed.get(domain,()):return self.reply(403,{"error":"Action not supported"})
                 if device["state"] in ("unavailable","unknown"):return self.reply(409,{"error":"Device unavailable"})
                 payload={"entity_id":entity}

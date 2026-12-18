@@ -54,7 +54,10 @@ def main():
     by_domain = lambda *domains: [x for x in states if x['entity_id'].split('.')[0] in domains]
     calendars = choose('Calendars', by_domain('calendar'))
     cameras = choose('Cameras', by_domain('camera'))
-    music = choose('Music Assistant speakers', [x for x in by_domain('media_player') if x['attributes'].get('app_id') == 'music_assistant'])
+    players = by_domain('media_player')
+    music = choose('Music Assistant speakers', [x for x in players if x['attributes'].get('app_id') == 'music_assistant'])
+    # The Plex integration names its clients (Plexamp, Plex Web, ...) media_player.plex_*.
+    plex = choose('Plex / Plexamp players', [x for x in players if x['entity_id'].startswith('media_player.plex_') and x['entity_id'] not in music])
     controls = choose('Lights, switches and fans', by_domain('light', 'switch', 'fan'))
     climate = choose('Thermostats', by_domain('climate'))
     sensors = choose('Status sensors', by_domain('sensor', 'binary_sensor'))
@@ -70,9 +73,9 @@ def main():
         'timezone': info.get('time_zone', 'UTC'), 'listen_host': '0.0.0.0', 'port': 8089,
         'ha_url': url, 'ha_token': token, 'auth': {'username': username, 'password': password},
         'calendars': {x: names[x] for x in calendars}, 'cameras': {x: {} for x in cameras},
-        'home_camera': cameras[0] if cameras else '', 'music_players': music,
+        'home_camera': cameras[0] if cameras else '', 'music_players': music + plex, 'plex_players': plex,
         'weather_entity': weather[0] if weather else '',
-        'include_entities': list(dict.fromkeys(cameras + music + controls + climate + sensors)),
+        'include_entities': list(dict.fromkeys(cameras + music + plex + controls + climate + sensors)),
         'exclude_entities': [], 'entity_replacements': {}, 'camera_settings': [], 'favorite_buttons': {},
     }
     # An empty selection must not silently mean every device is authorized.

@@ -104,12 +104,51 @@ provider-specific camera bridges. See the official installation guides below.
 - ES5 JavaScript, XMLHttpRequest, and flexbox layouts for older Safari.
 - Server-side entity/action validation; HA credentials never appear in page source.
 
-Music requires **Music Assistant plus its HA integration**. Configure providers
+**Plex / Plexamp** players from HA's Plex integration also work (see below).
+The Music Assistant features need **Music Assistant plus its HA integration**. Configure providers
 (such as Spotify or Pandora) and player providers (such as AirPlay) in Music
 Assistant itself. Provider subscriptions and restrictions still apply. Favorites
 save to Music Assistant; they are not Pandora thumbs-up. The picker lists synced
 library items, not a global Spotify search. Queue display shows current and next,
 not a full queue editor. Grouping/synchronization depends on your players.
+
+## Plex / Plexamp players
+
+Plexamp (and other Plex clients) appear in HA as `media_player.plex_*` entities
+once the HA **Plex** integration is set up. The setup wizard lists them under
+"Plex / Plexamp players". To add one by hand, put it in `music_players`,
+`include_entities` and `plex_players` (entities named `media_player.plex_*` are
+detected as Plex even without `plex_players`; use it if you renamed the entity).
+
+For Plex players the dashboard shows now-playing, artwork, previous/play/pause/
+next/stop and volume, plus a **Browse** screen that walks your Plex server
+(Library → artists → albums → tracks, Playlists, Recently added) with a filter box.
+Each item can be played, or shuffled when it is an artist/album/playlist.
+
+Limits of the HA Plex integration, not of this dashboard: no shuffle/repeat
+toggles, no queue view, no grouping/multi-room, and no "save" (favorite) button.
+A Plexamp client only appears as available while the app is open and reachable;
+otherwise HA reports it `unavailable` and the row says so. The first open of a very
+large music library can take ~15 seconds (it is cached for five minutes afterwards).
+The Plex browser also lists non-music libraries (Movies, TV); Plexamp cannot play those.
+
+### RustAmp internet radio (optional)
+
+RustAmp (a headless Plexamp-style player) clients play internet radio outside Plex, so HA reports
+the player as idle. If the player has a RustAmp web UI, point the dashboard at it and
+the Media page shows the station, the current song from the stream, and the station icon:
+
+```json
+"rustamp_players": {"media_player.plex_rustamp_linux": "http://192.168.0.81:32500"}
+```
+
+Open **Browse → ♫ Radio** to pick a station: your RustAmp favorites, the most-listened
+stations worldwide, or a search. ☆ Save adds a station to RustAmp's favorites (and ★ Saved
+removes it). The dashboard server reads `/api/status` from that address (it must be reachable from the
+dashboard server, not the tablet). A real Plex session always wins over the radio display.
+While radio is showing, play/pause, stop and volume are sent straight to RustAmp's own API
+(HA's Plex commands would not reach the radio); next/previous are hidden because they do not
+apply to a station. If RustAmp is unreachable the player simply falls back to HA's state.
 
 ## Cameras: important compatibility detail
 
@@ -151,7 +190,9 @@ prefer manual setup. Replace the placeholder values before starting. In particul
 | `include_entities` | Explicit device allowlist; wizard fills this |
 | `exclude_entities` | Hide entities even if selected |
 | `calendars` | Map calendar IDs to display names |
-| `music_players` | Music Assistant media-player IDs only |
+| `music_players` | Media players shown on the Music page (Music Assistant, Plex/Plexamp, other) |
+| `rustamp_players` | Optional map of media-player ID → RustAmp web UI URL, to show its internet radio |
+| `plex_players` | Subset of `music_players` that are Plex clients (`media_player.plex_*` is auto-detected) |
 | `cameras`, `home_camera` | Allowed cameras and the home-screen camera |
 | `favorite_buttons` | Optional media-player ID → HA favorite button ID overrides |
 | `entity_replacements` | Old entity → replacement; hides old only when replacement exists |
